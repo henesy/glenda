@@ -1,11 +1,13 @@
 package mux
 
 import (
-	"github.com/bwmarrin/discordgo"
+	"math"
+	"strconv"
+	"strings"
 	"time"
-sc	"strconv"
-)
 
+	"github.com/bwmarrin/discordgo"
+)
 
 // Channel for posting reminders -- inits in main
 var RemChan chan Reminder
@@ -75,62 +77,60 @@ func Reminders() {
 	}
 }
 
-// Reminds a user about a given reason after a specified time interval has passed
-func (m *Mux) RemindMe(ds *discordgo.Session, dm *discordgo.Message, ctx *Context) {
-	resp := ""
-	
-	// remindme 20m dothing
-	if len(ctx.Fields) >= 3 {
-		var rem Reminder
-		periodLong := ctx.Fields[1]
-		reasonLong := ctx.Fields[2 : len(ctx.Fields)]
-		rem.User = *dm.Author
-		rem.ChannelID = dm.ChannelID
-		//rem.Session = *ds
-		
-		reason := ""
-		for _, v := range reasonLong {
-			reason += v
-			reason += " "
+// parsePeriod reads one field so a description starting with a number stays intact.
+func parsePeriod(s string) (time.Duration, bool) {
+	s = strings.TrimPrefix(s, "+")
+	var total time.Duration
+	for len(s) > 0 {
+		i := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
 		}
-		rem.Reason = reason
-		
-		interval := periodLong[len(periodLong)-1]
-		period, err := sc.Atoi(periodLong[:len(periodLong)-1])
+		n, err := strconv.ParseInt(s[:i], 10, 64)
 		if err != nil {
-			resp += "Invalid period value."
-			goto SEND
+			return 0, false
 		}
-		
-		var dur time.Duration
-		switch interval {
-		case 's':
-			dur = time.Second
-		case 'm':
-			dur = time.Minute
-		case 'h':
-			dur = time.Hour
-		case 'd':
-			dur = time.Hour * time.Duration(24)
+		j := i
+		for j < len(s) && s[j] >= 'a' && s[j] <= 'z' {
+			j++
+		}
+		var unit time.Duration
+		switch s[i:j] {
+		case "s", "second", "seconds":
+			unit = time.Second
+		case "m", "minute", "minutes":
+			unit = time.Minute
+		case "h", "hour", "hours":
+			unit = time.Hour
+		case "d", "day", "days":
+			unit = 24 * time.Hour
 		default:
-			resp += "Invalid interval specifier."
-			goto SEND
+			return 0, false
 		}
-
-		rem.NotifyAfter = time.Now().Add(time.Duration(period) * dur)
-		
-		RemChan <- rem
-		
-		resp += "Ok."
-		
-	} else {
-		resp += "Please specify a time operator in the form [int][type] and a description (20h do thing)."
+		if n > int64((math.MaxInt64-total)/unit) {
+			return 0, false
+		}
+		total += time.Duration(n) * unit
+		s = s[j:]
 	}
-	
-	SEND:
+	return total, total > 0
+}
+
+func (m *Mux) RemindMe(ds *discordgo.Session, dm *discordgo.Message, ctx *Context) {
+	var resp string
+	if len(ctx.Fields) < 3 {
+		resp = "Please include a time and a description, e.g. remindme 20m take a break."
+	} else if dur, ok := parsePeriod(ctx.Fields[1]); !ok {
+		resp = "Use a positive time in whole days, hours, minutes or seconds without spaces, e.g. remindme 1h20m take a break."
+	} else {
+		RemChan <- Reminder{
+			NotifyAfter: time.Now().Add(dur),
+			Reason:      strings.Join(ctx.Fields[2:], " ") + " ",
+			User:        *dm.Author,
+			ChannelID:   dm.ChannelID,
+		}
+		resp = "Reminder set for " + ctx.Fields[1] + " from now."
+	}
 	resp += "\n"
-
 	ds.ChannelMessageSend(dm.ChannelID, resp)
-
-	return
 }
